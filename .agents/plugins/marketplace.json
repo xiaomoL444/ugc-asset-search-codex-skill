@@ -1,0 +1,20 @@
+{
+  "name": "miliastra-asset-search",
+  "interface": {
+    "displayName": "Miliastra Wonderland Assets · 千星奇域素材"
+  },
+  "plugins": [
+    {
+      "name": "ugc-asset-search",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}
