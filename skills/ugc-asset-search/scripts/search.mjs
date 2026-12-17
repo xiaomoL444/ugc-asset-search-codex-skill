@@ -1,6 +1,8 @@
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
-import { createHash, randomUUID } from 'node:crypto';
+import { readFile, stat } from 'node:fs/promises';
+import { getAssetDetails, getCatalogInfo, searchAssets } from '../runtime/asset-search.mjs';
+import { createCatalogSync, saveCache } from '../runtime/catalog-sync.mjs';
+import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -10,39 +12,11 @@ import { detectSystemLanguage, resolveLocale } from './locale.mjs';
 const oss = 'https://oss.xiaomol444.xyz/ugc-tool-data';
 const playerSite = 'https://tool.xiaomol444.xyz';
 const checkInterval = 5 * 60_000;
-const cacheSchema = 1;
 const mediaSchema = 2;
 const maxGuidanceBytes = 65_536;
 const installedRuntime = new URL('../runtime/', import.meta.url);
 const repositoryRuntime = new URL('../../../tools/ai-search-service/', import.meta.url);
-const runtime = existsSync(new URL('asset-search.mjs', installedRuntime)) ? installedRuntime : repositoryRuntime;
-const { createAssetCatalogLoader } = await import(new URL('asset-catalog-loader.mjs', runtime));
-const { getAssetDetails, getCatalogInfo, searchAssets } = await import(new URL('asset-search.mjs', runtime));
-
-async function readCloudJson(path, maxBytes) {
-  const response = await fetch(`${oss}/${path}`, {
-    cache: 'no-store',
-    redirect: 'error',
-    signal: AbortSignal.timeout(25_000),
-  });
-  if (!response.ok) throw new Error(`${path} returned HTTP ${response.status}`);
-  let bytes = 0;
-  const chunks = [];
-  for await (const chunk of response.body) {
-    bytes += chunk.byteLength;
-    if (bytes > maxBytes) throw new Error(`${path} exceeds the metadata size limit`);
-    chunks.push(chunk);
-  }
-  return JSON.parse(Buffer.concat(chunks).toString('utf8').replace(/^\uFEFF/u, ''));
-}
-
-async function releaseMarker() {
-  const marker = await readCloudJson(`AISearch/index.json?_t=${Date.now()}`, 65_536);
-  if (typeof marker?.data !== 'string' || !marker.data.trim() || marker.data.length > 256) {
-    throw new Error('Invalid AISearch release marker');
-  }
-  return marker.data.trim();
-}
+const runtime = existsSync(new URL('asset-features.mjs', installedRuntime)) ? installedRuntime : repositoryRuntime;
 
 function mediaPath(value, extensions) {
   if (typeof value !== 'string' || !value || value.length > 512 || /[\\:%?#\p{Cc}]/u.test(value)) return;
@@ -52,11 +26,7 @@ function mediaPath(value, extensions) {
   return segments.map(encodeURIComponent).join('/');
 }
 
-async function loadPreviewMetadata() {
-  const [effects, music] = await Promise.all([
-    readCloudJson('EffectPlayer/data.json', 12_000_000),
-    readCloudJson('BgmPlayer/data.json', 4_000_000),
-  ]);
+function previewMetadata(effects, music) {
   const effectRows = effects?.effectData;
   const songs = music?.data ?? music?.musicData;
   if (!effectRows || typeof effectRows !== 'object' || Array.isArray(effectRows) || !Array.isArray(songs)) {
@@ -85,86 +55,11 @@ async function loadPreviewMetadata() {
   return { schema: mediaSchema, effect, bgm };
 }
 
-async function loadCloudCatalog() {
-  const env = { ASSET_FEATURES_BASE_URL: oss };
-  const options = { indexDriven: true, timeoutMs: 30_000 };
-  try {
-    return await createAssetCatalogLoader(options).read(env);
-  } catch (error) {
-    if (error.code !== 'ASSET_FEATURES_INVALID') throw error;
-    // The Worker identities support older releases whose public player tables have drifted.
-    // A later release can publish a new identity set verified against its feature manifests.
-    const packaged = new URL('build-ai-asset-catalog.cjs', installedRuntime);
-    const builder = existsSync(packaged) ? packaged : new URL('../../../scripts/build-ai-asset-catalog.cjs', import.meta.url);
-    const { buildIdentityCatalog, readSnapshots } = (await import(builder)).default;
-    const identities = buildIdentityCatalog(await readSnapshots(oss));
-    return createAssetCatalogLoader({ ...options, identities }).read(env);
-  }
-}
-
-async function readCache(file) {
-  try {
-    const modified = (await stat(file)).mtimeMs;
-    const snapshot = JSON.parse(await readFile(file, 'utf8'));
-    if (snapshot.schema === cacheSchema && snapshot.release && snapshot.catalog?.assets?.length
-        && snapshot.media?.effect && snapshot.media?.bgm) return { snapshot, modified };
-  } catch (error) {
-    if (!(error instanceof SyntaxError) && error.code !== 'ENOENT') throw error;
-  }
-  return null;
-}
-
-async function saveCache(directory, file, snapshot) {
-  await mkdir(directory, { recursive: true });
-  const pending = join(directory, `${randomUUID()}.tmp`);
-  try {
-    await writeFile(pending, JSON.stringify(snapshot), { flag: 'wx' });
-    await rename(pending, file);
-  } finally {
-    await rm(pending, { force: true });
-  }
-}
-
-async function loadSnapshot(directory, { offline, force }) {
-  const file = join(directory, 'catalog.json');
-  const cached = await readCache(file);
-  if (offline) {
-    if (!cached) throw new Error('Run sync with network access before searching offline');
-    return { ...cached.snapshot, status: 'offline' };
-  }
-  const currentMedia = cached?.snapshot.media.schema === mediaSchema;
-  if (!force && currentMedia && Date.now() - cached.modified < checkInterval) {
-    return { ...cached.snapshot, status: 'cached' };
-  }
-  try {
-    const release = await releaseMarker();
-    if (release === cached?.snapshot.release) {
-      if (!currentMedia) {
-        const media = await loadPreviewMetadata();
-        if (await releaseMarker() !== release) throw new Error('The cloud catalog changed during sync. Try syncing again.');
-        const next = { ...cached.snapshot, media };
-        await saveCache(directory, file, next);
-        return { ...next, status: 'synced' };
-      }
-      const checked = new Date();
-      await utimes(file, checked, checked);
-      return { ...cached.snapshot, status: 'current' };
-    }
-    const [snapshot, media] = await Promise.all([
-      loadCloudCatalog(),
-      loadPreviewMetadata(),
-    ]);
-    if (snapshot.featureSync.markerVersion !== release || await releaseMarker() !== release) {
-      throw new Error('The cloud catalog changed during sync. Try syncing again.');
-    }
-    const next = { schema: cacheSchema, release, catalog: snapshot.catalog, media };
-    await saveCache(directory, file, next);
-    return { ...next, status: 'synced' };
-  } catch (error) {
-    if (!cached) throw new Error(`Initial cloud sync failed: ${error.message}`, { cause: error });
-    return { ...cached.snapshot, status: 'stale', syncError: error.message };
-  }
-}
+const packaged = new URL('build-ai-asset-catalog.cjs', installedRuntime);
+const loadSnapshot = createCatalogSync({
+  oss, runtime, builder: existsSync(packaged) ? packaged : new URL('../../../scripts/build-ai-asset-catalog.cjs', import.meta.url),
+  preview: previewMetadata, mediaSchema, checkInterval,
+});
 
 function extractSearchGuidance(source) {
   // Website-only output and tool transport are handled by the current host.
@@ -227,8 +122,8 @@ function previewLinks(asset, media) {
 }
 
 function cardDetails(input, env, media) {
-  if (!Array.isArray(input.assets) || !input.assets.length || input.assets.length > 50) {
-    throw new Error('Cards require one to fifty selected assets');
+  if (!Array.isArray(input.assets) || !input.assets.length) {
+    throw new Error('Cards require at least one selected asset');
   }
   const items = [], missingIds = [], seen = new Set();
   for (const entry of input.assets) {
@@ -246,12 +141,12 @@ function cardDetails(input, env, media) {
       resourceId: asset.resourceId, id: asset.id, kind: asset.kind, title: asset.title,
       duration: asset.duration, isLoop: asset.isLoop, href: asset.href, media: asset.media,
       summary: effectAudio ? asset.audioShortDescription : asset.shortDescription,
-      description: (effectAudio ? asset.audioDescription : asset.description).slice(0, 650),
-      keywords: (effectAudio ? asset.audioKeywords : asset.keywords).slice(0, 8),
-      suggestedUses: (effectAudio ? asset.audioSuggestedUses : asset.suggestedUses).slice(0, 6),
+      description: effectAudio ? asset.audioDescription : asset.description,
+      keywords: effectAudio ? asset.audioKeywords : asset.keywords,
+      suggestedUses: effectAudio ? asset.audioSuggestedUses : asset.suggestedUses,
       ...(effectAudio ? { audioMatch: true } : {}),
       ...(matchType === 'suggestion' ? { matchType } : {}),
-      ...(typeof reason === 'string' && reason.trim() ? { reason: reason.trim().slice(0, 300) } : {}),
+      ...(typeof reason === 'string' && reason.trim() ? { reason: reason.trim() } : {}),
     });
   }
   return { items, missingIds };
@@ -259,6 +154,39 @@ function cardDetails(input, env, media) {
 
 function output(value) {
   process.stdout.write(`${JSON.stringify(value)}\n`);
+}
+
+// Always read the same snapshot as offline search. Do not run prepare, load
+// guidance, repair files on disk, or use the release marker as version evidence.
+async function cacheStatus(directory, giVersion) {
+  if (giVersion !== undefined && !/^\d+(?:\.\d+)+$/u.test(giVersion)) throw new Error('Expected a game version such as 7.3');
+  const base = { offline: true, ...(giVersion ? { giVersion } : {}) };
+  let snapshot;
+  try {
+    snapshot = await loadSnapshot(directory, { offline: true });
+  } catch (error) {
+    // Offline loading normally reports a single error for missing and invalid files.
+    try {
+      await stat(join(directory, 'catalog.json'));
+    } catch (failure) {
+      return { ...base, cacheStatus: failure.code === 'ENOENT' ? 'missing' : 'unavailable' };
+    }
+    return { ...base, cacheStatus: error.code ? 'unavailable' : 'invalid' };
+  }
+  const { release, catalog } = snapshot;
+  const env = { ASSET_SEARCH_CATALOG: catalog, RETRIEVAL_MODE: 'keyword' };
+  const matches = giVersion ? catalog.assets.filter(asset => asset.giVersion === giVersion) : catalog.assets;
+  const probe = matches[0] ?? catalog.assets[0];
+  try {
+    const { count, indexVersion } = getCatalogInfo(env);
+    const { candidates } = await searchAssets({ query: probe.resourceId, scope: probe.kind, limit: 1 }, env);
+    if (candidates[0]?.resourceId !== probe.resourceId) return { ...base, cacheStatus: 'unavailable' };
+    return { ...base, cacheStatus: 'ready', release, indexVersion, assetCount: count,
+      ...(giVersion ? { matchingCount: matches.length } : {}),
+      ...(matches.length ? { verifiedId: probe.resourceId } : {}) };
+  } catch {
+    return { ...base, cacheStatus: 'unavailable' };
+  }
 }
 
 async function inputFrom(filename) {
@@ -276,14 +204,21 @@ async function inputFrom(filename) {
 async function main() {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
     input: { type: 'string' }, 'cache-dir': { type: 'string' }, offline: { type: 'boolean' },
-    help: { type: 'boolean', short: 'h' },
+    'gi-version': { type: 'string' }, help: { type: 'boolean', short: 'h' },
   } });
   const [command] = positionals;
   if (values.help || !command) {
-    process.stdout.write('Usage: node search.mjs locale|prepare|sync|search|details|cards|preview [--input JSON_FILE] [--offline] [--cache-dir DIRECTORY]\n');
+    process.stdout.write('Usage: node search.mjs status [--gi-version 7.3] (always offline)\n       node search.mjs locale|prepare|sync|search|details|cards|preview [--input JSON_FILE] [--offline] [--cache-dir DIRECTORY]\n');
     return;
   }
-  if (!['locale', 'prepare', 'sync', 'search', 'details', 'cards', 'preview'].includes(command) || positionals.length !== 1) throw new Error('Invalid command');
+  if (!['locale', 'status', 'prepare', 'sync', 'search', 'details', 'cards', 'preview'].includes(command) || positionals.length !== 1) throw new Error('Invalid command');
+  const directory = values['cache-dir'] ?? join(homedir(), '.cache', 'ugc-asset-search-v1');
+  if (command === 'status') {
+    output(await cacheStatus(directory, values['gi-version']));
+    return;
+  }
+  if (values['gi-version'] !== undefined) throw new Error('--gi-version is only supported for status');
+  if (command === 'sync' && values.offline) throw new Error('Cannot sync offline. Use status to check the local cache.');
   if (command === 'locale') {
     const systemLanguage = detectSystemLanguage();
     output({ systemLanguage, locale: resolveLocale(systemLanguage) });
@@ -294,7 +229,6 @@ async function main() {
   if (readsInput && (!input || typeof input !== 'object' || Array.isArray(input))) {
     throw new Error('Expected a JSON object');
   }
-  const directory = values['cache-dir'] ?? join(homedir(), '.cache', 'ugc-asset-search-v1');
   const options = { offline: values.offline, force: command === 'sync' };
   const followsGuidance = !options.offline || command === 'prepare' || command === 'sync';
   const [snapshot, guidance] = await Promise.all([
@@ -318,7 +252,7 @@ async function main() {
   if (command === 'search') {
     const batch = Object.hasOwn(input, 'queries');
     const queries = batch ? input.queries : [input];
-    if (!Array.isArray(queries) || !queries.length || queries.length > 8) throw new Error('Pass one to eight queries');
+    if (!Array.isArray(queries) || !queries.length) throw new Error('Pass at least one query');
     const results = await Promise.all(queries.map(async query => {
       if (!query || typeof query !== 'object' || Array.isArray(query)) throw new Error('Expected a query object');
       const locale = resolveLocale(query.locale ?? input.locale);
@@ -338,18 +272,12 @@ async function main() {
     output({ ...metadata, locale, ...cardDetails({ ...input, locale }, env, media) });
     return;
   }
-  if (!Array.isArray(input.assets) || !input.assets.length || input.assets.length > 50) {
-    throw new Error('Preview requires one to fifty selected assets');
+  if (!Array.isArray(input.assets) || !input.assets.length) {
+    throw new Error('Preview requires at least one selected asset');
   }
-  const reasons = new Map(input.assets.map(asset => [asset.id, String(asset.reason ?? '').slice(0, 300)]));
+  const reasons = new Map(input.assets.map(asset => [asset.id, String(asset.reason ?? '')]));
   const ids = [...reasons.keys()];
-  const assets = [], missingIds = [];
-  // The shared catalog accepts up to ten IDs per details lookup.
-  for (let start = 0; start < ids.length; start += 10) {
-    const batch = getAssetDetails({ ids: ids.slice(start, start + 10), locale }, undefined, env);
-    assets.push(...batch.assets);
-    missingIds.push(...batch.missingIds);
-  }
+  const { assets, missingIds } = getAssetDetails({ ids, locale }, undefined, env);
   if (!assets.length) throw new Error('No selected resource IDs exist in the local catalog');
   const items = assets.map(asset => ({ ...previewLinks(asset, media), reason: reasons.get(asset.resourceId) }));
   const url = await servePreview(items, locale);

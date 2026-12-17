@@ -37,6 +37,16 @@ function inlineTool(uri, descriptor) {
   };
 }
 
+const statusTool = {
+  name: 'get_asset_cache_status',
+  title: '检查千星奇域本机素材缓存',
+  description: 'Always call again this turn for current Miliastra cache state, local catalog version or offline availability, even on follow-ups. Pass giVersion for game-version questions. Never infer availability from past results. Reads only the local catalog and probes one ID, without syncing or opening cards. For specific assets, also search offline. 现在不同步能查到某版本的素材吗？每轮先查本机。',
+  annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  inputSchema: {
+    type: 'object', additionalProperties: false,
+    properties: { giVersion: { type: 'string', pattern: '^\\d+(?:\\.\\d+)+$', description: 'Exact game version, e.g. 7.3' } },
+  },
+};
 const sampleTool = inlineTool(resultsUri, {
   name: 'show_audio_50419',
   title: '播放千星奇域音效 50419',
@@ -46,17 +56,22 @@ const sampleTool = inlineTool(resultsUri, {
 const resultsTool = inlineTool(resultsUri, {
   name: 'show_asset_cards',
   title: '展示千星奇域素材卡片',
-  description: 'Render ordered asset results from the local ugc-asset-search Skill as inline sound, effect and BGM cards. Supply actual resource IDs from the local Skill; this tool only looks up selected IDs and never searches or downloads media.',
+  description: 'Call exactly once per user turn, after all searches and checks. Each call replaces the entire panel. Merge all final sound, effect and BGM selections across every group, plan and page into one ordered, deduplicated assets array. Never call per group or to inspect candidates. Use only real IDs from the local Skill.',
   inputSchema: {
-    type: 'object', required: ['assets'], additionalProperties: false,
+    type: 'object', required: ['totalSelected', 'assets'], additionalProperties: false,
     properties: {
+      totalSelected: {
+        type: 'integer', minimum: 1,
+        description: 'Number of distinct IDs in the complete final selection for this user turn, across all groups combined.',
+      },
       assets: {
-        type: 'array', minItems: 1, maxItems: 50,
+        type: 'array', minItems: 1,
+        description: 'All final cards in display order in one flat list. Include the group name in each reason when useful.',
         items: {
           type: 'object', required: ['id'], additionalProperties: false,
           properties: {
             id: { type: 'string', pattern: assetIdPattern },
-            reason: { type: 'string', maxLength: 300 },
+            reason: { type: 'string' },
             matchType: { enum: ['feature', 'suggestion'] },
             audioMatch: { type: 'boolean' },
           },
@@ -77,17 +92,28 @@ const resultsTool = inlineTool(resultsUri, {
 
 function readCards(input) {
   const assets = input?.assets;
-  if (!Array.isArray(assets) || !assets.length || assets.length > 50
+  if (!Array.isArray(assets) || !assets.length
     || assets.some(item => typeof item?.id !== 'string' || !assetId.test(item.id))
     || (input.locale !== undefined && !locales.includes(input.locale))) {
-    throw { code: -32602, message: 'Expected one to fifty valid resource IDs and a supported locale' };
+    throw { code: -32602, message: 'Expected at least one valid resource ID and a supported locale' };
   }
-  const selected = assets.map(({ id, reason, matchType, audioMatch }) => ({
-    id, reason: typeof reason === 'string' ? reason.slice(0, 300) : undefined,
+  // Clients that cached the old tool schema may still send only assets.
+  // Never accumulate selections across calls or mix separate user turns.
+  const unique = new Map();
+  for (const asset of assets) if (!unique.has(asset.id)) unique.set(asset.id, asset);
+  if (Object.hasOwn(input, 'totalSelected') && input.totalSelected !== unique.size) {
+    throw { code: -32602, message: 'Incomplete card selection. Combine every group in one call. totalSelected must equal the number of distinct IDs across the entire selection.' };
+  }
+  const selected = Array.from(unique.values(), ({ id, reason, matchType, audioMatch }) => ({
+    id, reason: typeof reason === 'string' ? reason : undefined,
     matchType: matchType === 'suggestion' ? matchType : undefined,
     audioMatch: audioMatch === true,
   }));
-  const locale = input.locale;
+  return runOffline(['cards'], { assets: selected, locale: input.locale }).then(({ items, missingIds, locale }) =>
+    ({ items, missingIds, locale: locale ?? input.locale ?? 'zh-CN' }));
+}
+
+function runOffline(args, input) {
   const bundledSkill = new URL('./skills/ugc-asset-search/scripts/search.mjs', import.meta.url);
   const repositorySkill = new URL('../../skills/ugc-asset-search/scripts/search.mjs', import.meta.url);
   const skill = [bundledSkill, repositorySkill].find(candidate => existsSync(candidate));
@@ -96,19 +122,18 @@ function readCards(input) {
   );
   if (!existsSync(scriptPath)) throw new Error('未找到本机 ugc-asset-search Skill');
   return new Promise((resolve, reject) => {
-    const child = execFile(process.execPath, [scriptPath, 'cards', '--offline'], {
-      encoding: 'utf8', timeout: 20_000, maxBuffer: 2_000_000, windowsHide: true,
+    const child = execFile(process.execPath, [scriptPath, ...args, '--offline'], {
+      encoding: 'utf8', timeout: 20_000, maxBuffer: Infinity, windowsHide: true,
     }, (error, stdout, stderr) => {
       if (error) return reject(new Error(stderr.trim() || '本地素材索引读取失败'));
       try {
-        const { items, missingIds, locale: resolvedLocale } = JSON.parse(stdout);
-        resolve({ items, missingIds, locale: resolvedLocale ?? locale ?? 'zh-CN' });
+        resolve(JSON.parse(stdout));
       } catch (failure) {
         reject(failure);
       }
     });
     child.stdin.on('error', () => {});
-    child.stdin.end(JSON.stringify({ assets: selected, locale }));
+    child.stdin.end(JSON.stringify(input));
   });
 }
 
@@ -141,12 +166,13 @@ async function responseFor(method, params) {
         protocolVersion: supported.includes(params.protocolVersion) ? params.protocolVersion : '2025-11-25',
         capabilities: { tools: {}, resources: {} },
         serverInfo: { name: 'ugc-audio-card', version },
+        instructions: 'For current Miliastra cache, local catalog version or offline availability questions, call get_asset_cache_status anew each turn. Do not sync or rely on earlier results. Check specific assets with offline search.',
       };
     }
     case 'ping':
       return {};
     case 'tools/list':
-      return { tools: [resultsTool, sampleTool] };
+      return { tools: [resultsTool, sampleTool, statusTool] };
     case 'resources/list':
       return { resources: [
         { uri: resultsUri, name: 'asset-results', mimeType },
@@ -157,6 +183,16 @@ async function responseFor(method, params) {
     case 'resources/read':
       return readResource(params.uri);
     case 'tools/call': {
+      if (params.name === statusTool.name) {
+        const input = params.arguments ?? {};
+        const { giVersion } = input;
+        if (typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(key => key !== 'giVersion')
+            || (giVersion !== undefined && (typeof giVersion !== 'string' || !/^\d+(?:\.\d+)+$/u.test(giVersion)))) {
+          throw { code: -32602, message: 'Expected an optional giVersion such as "7.3"' };
+        }
+        const status = await runOffline(giVersion ? ['status', '--gi-version', giVersion] : ['status']);
+        return { content: [{ type: 'text', text: JSON.stringify(status) }], structuredContent: status };
+      }
       if (params.name === resultsTool.name) {
         const result = await readCards(params.arguments);
         return {
