@@ -7,14 +7,19 @@
     {
       "name": "ugc-asset-search",
       "source": {
-        "source": "local",
-        "path": "./"
+        "source": "url",
+        "url": "https://github.com/xiaomoL444/ugc-asset-search-codex-skill.git",
+        "ref": "main"
       },
       "policy": {
         "installation": "AVAILABLE",
         "authentication": "ON_INSTALL"
       },
-      "category": "Productivity"
+      "category": "Productivity",
+      "interface": {
+        "displayName": "Miliastra Asset Search · 千星奇域素材搜索",
+        "shortDescription": "Search Miliastra Wonderland assets and preview them in Codex."
+      }
     }
   ]
 }
